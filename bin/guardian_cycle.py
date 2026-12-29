@@ -3558,12 +3558,21 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
             return 2
 
     thresholds = {}
-    if args.stale_after:
+    if args.stale_after is not None:
         thresholds["stale_after_seconds"] = args.stale_after
-    if args.warn_pct:
+    if args.warn_pct is not None:
         thresholds["resource_warn_pct"] = args.warn_pct
-    if args.crit_pct:
+    if args.crit_pct is not None:
         thresholds["resource_crit_pct"] = args.crit_pct
+    try:
+        # Threshold validation at startup (M86): a malformed
+        # threshold (0/negative/warn>=crit/NaN) is a config error
+        # (exit 2) before any cycle runs, never silently defaulted.
+        observe_mod.evaluate([], thresholds=thresholds)
+    except ValueError as error:
+        print("guardian_cycle: invalid thresholds: %s" % error,
+              file=sys.stderr)
+        return 2
 
     common = dict(
         sleep_fn=sleep_fn, now=args.now, now_fn=now_fn,
