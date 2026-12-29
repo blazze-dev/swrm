@@ -38,6 +38,12 @@ Hard guardrails:
   truncation is counted in the output, never silent.
 - Malformed timeline/policy/work-item input fails loud
   (``ValueError`` / CLI exit 2), never a silently empty plan.
+  M87 (#542) extends this to semantic corruption: present-but-
+  malformed state-deciding fields (NaN cooldown/timestamps,
+  ``open: "false"``, ``snapshot_states: "down"``, duplicate
+  subjects/work items, typo'd policy keys) raise instead of being
+  coerced into a restart/reschedule candidate or bypassing the
+  cooldown. Missing optional fields keep legacy defaults.
 
 Execution, ledger writes and real evidence are slice 2 (#348).
 Stdlib only, no network, no LLM. No existing subcommand signature,
@@ -48,6 +54,7 @@ changes; this is a new standalone preview entry, like the timeline.
 import argparse
 import hashlib
 import json
+import math
 import sys
 import time
 
@@ -58,6 +65,22 @@ MAX_WORK_ITEMS = 10000
 MAX_PRIOR_ACTIONS = 10000
 
 MAX_PLAN_AGE_S = 86400
+# M87: semantic-corruption bounds. The timeline producer
+# (guardian_timeline) caps subjects at 1000, subject length at 200
+# and ledger lines at 200000; mirror those so a hand-fed or corrupt
+# timeline cannot exceed what the real producer can emit.
+TIMELINE_SCHEMA = "guardian-timeline/1"
+MAX_SUBJECT_LEN = 200
+MAX_EPISODES_PER_SUBJECT = 200000
+DECISIONS = ("allow", "pause_new", "bypassed", "error")
+SNAPSHOT_STATES = ("down", "degraded", "stale", "unknown",
+                   "drained", "ok")
+# Policy keys the planner owns, plus the executor-owned ``hooks``
+# block that shares the same policy document (guardian_recovery_exec
+# validates its contents; the planner only tolerates its presence).
+POLICY_KEYS = frozenset(("max_actions", "cooldown_s",
+                         "per_subject_cap", "allowed_actions",
+                         "max_plan_age_s", "hooks"))
 
 DEFAULT_POLICY = {
     "max_actions": 5,
@@ -78,6 +101,22 @@ def _num(value):
     return None
 
 
+def _epoch(value):
+    """Finite epoch seconds >= 0 as float, or None if malformed."""
+    number = _num(value)
+    if number is None or not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def _clean_id(value):
+    """Non-empty, unpadded string id, or None if malformed."""
+    if not isinstance(value, str) or not value \
+            or value != value.strip() or len(value) > MAX_SUBJECT_LEN:
+        return None
+    return value
+
+
 def _fingerprint(subject, action, episode_started_at):
     raw = "%s|%s|%s" % (subject, action, episode_started_at)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
@@ -87,6 +126,12 @@ def merge_policy(policy):
     """Validate an explicit policy dict; raise ValueError if malformed."""
     if not isinstance(policy, dict):
         raise ValueError("policy must be a JSON object")
+    unknown = sorted(str(key) for key in policy
+                     if key not in POLICY_KEYS)
+    if unknown:
+        # A typo'd key (cooldown_sec) used to silently default the
+        # bound it meant to set (M87).
+        raise ValueError("policy has unknown keys: %s" % unknown)
     merged = dict(DEFAULT_POLICY)
     merged["allowed_actions"] = list(DEFAULT_POLICY["allowed_actions"])
     for key in ("max_actions", "per_subject_cap"):
@@ -98,8 +143,11 @@ def merge_policy(policy):
             merged[key] = value
     if "cooldown_s" in policy:
         value = _num(policy["cooldown_s"])
-        if value is None or value < 0:
-            raise ValueError("policy cooldown_s must be a number >= 0")
+        if value is None or not math.isfinite(value) or value < 0:
+            # NaN made every cooldown comparison false, so the same
+            # fingerprint was re-planned inside its cooldown (M87).
+            raise ValueError(
+                "policy cooldown_s must be a finite number >= 0")
         merged["cooldown_s"] = value
     if "max_plan_age_s" in policy:
         value = _num(policy["max_plan_age_s"])
@@ -112,7 +160,8 @@ def merge_policy(policy):
     if "allowed_actions" in policy:
         allowed = policy["allowed_actions"]
         if not isinstance(allowed, list) or not allowed or \
-                any(action not in ACTIONS for action in allowed):
+                any(action not in ACTIONS for action in allowed) or \
+                len(set(allowed)) != len(allowed):
             raise ValueError(
                 "policy allowed_actions must be a non-empty subset of %s"
                 % (list(ACTIONS),))
@@ -120,21 +169,124 @@ def merge_policy(policy):
     return merged
 
 
+def _validate_episode(subject, episode):
+    """One pause episode: present fields must be well-formed (M87).
+
+    Missing optional fields keep their legacy defaults; a present
+    but malformed state-deciding field (``open: "false"``,
+    ``snapshot_states: "down"``, ``blocked: true``,
+    ``started_at: NaN``) used to be coerced by truthiness/substring
+    membership into a real restart candidate, silently skipped, or
+    crash with a traceback the CLI does not catch.
+    """
+    if not isinstance(episode, dict):
+        raise ValueError(
+            "timeline subject %s pause episode malformed: %r"
+            % (subject, episode))
+    if "open" in episode and not isinstance(episode["open"], bool):
+        raise ValueError(
+            "timeline subject %s episode open must be a bool: %r"
+            % (subject, episode["open"]))
+    stamps = {}
+    for field in ("started_at", "ended_at"):
+        value = episode.get(field)
+        if value is not None:
+            value = _epoch(value)
+            if value is None:
+                raise ValueError(
+                    "timeline subject %s episode %s must be a finite "
+                    "epoch >= 0 or null: %r"
+                    % (subject, field, episode.get(field)))
+        stamps[field] = value
+    if episode.get("open") and stamps["ended_at"] is not None:
+        raise ValueError(
+            "timeline subject %s open episode carries ended_at %r"
+            % (subject, episode["ended_at"]))
+    if stamps["started_at"] is not None \
+            and stamps["ended_at"] is not None \
+            and stamps["ended_at"] < stamps["started_at"]:
+        raise ValueError(
+            "timeline subject %s episode ends before it starts: %r"
+            % (subject, episode))
+    duration = episode.get("duration_seconds")
+    if duration is not None:
+        number = _num(duration)
+        if number is None or not math.isfinite(number) or number < 0:
+            raise ValueError(
+                "timeline subject %s episode duration_seconds must "
+                "be a finite number >= 0 or null: %r"
+                % (subject, duration))
+        if stamps["started_at"] is not None \
+                and stamps["ended_at"] is not None and abs(
+                    number - (stamps["ended_at"]
+                              - stamps["started_at"])) > 1e-6:
+            raise ValueError(
+                "timeline subject %s episode duration_seconds %r "
+                "inconsistent with started_at/ended_at"
+                % (subject, duration))
+    for field in ("blocked", "bypassed"):
+        if field in episode:
+            value = episode[field]
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0:
+                raise ValueError(
+                    "timeline subject %s episode %s must be an int "
+                    ">= 0: %r" % (subject, field, value))
+    if "snapshot_states" in episode:
+        states = episode["snapshot_states"]
+        if not isinstance(states, list) or any(
+                state not in SNAPSHOT_STATES for state in states) \
+                or len(set(states)) != len(states):
+            raise ValueError(
+                "timeline subject %s episode snapshot_states must "
+                "be a list of known states %s: %r"
+                % (subject, list(SNAPSHOT_STATES), states))
+
+
 def _validate_timeline(timeline):
     if not isinstance(timeline, dict):
         raise ValueError("timeline must be a JSON object")
+    if "schema" in timeline and timeline["schema"] != TIMELINE_SCHEMA:
+        raise ValueError(
+            "timeline schema must be %r: %r"
+            % (TIMELINE_SCHEMA, timeline["schema"]))
     subjects = timeline.get("subjects")
     if not isinstance(subjects, list):
         raise ValueError("timeline subjects must be a list")
     if len(subjects) > MAX_SUBJECTS:
         raise ValueError("timeline subjects exceed cap %d" % MAX_SUBJECTS)
+    seen = set()
     for item in subjects:
-        if not isinstance(item, dict) or not item.get("subject"):
-            raise ValueError("timeline subject entry malformed: %r" % (item,))
-        if not isinstance(item.get("pause_episodes", []), list):
+        if not isinstance(item, dict):
+            raise ValueError(
+                "timeline subject entry malformed: %r" % (item,))
+        subject = _clean_id(item.get("subject"))
+        if subject is None:
+            raise ValueError(
+                "timeline subject must be a non-empty unpadded "
+                "string: %r" % (item.get("subject"),))
+        if subject in seen:
+            # Duplicates planned the same restart twice under one
+            # fingerprint (M87).
+            raise ValueError(
+                "timeline subject duplicated: %s" % subject)
+        seen.add(subject)
+        decision = item.get("current_decision")
+        if decision is not None and decision not in DECISIONS:
+            raise ValueError(
+                "timeline subject %s current_decision invalid: %r"
+                % (subject, decision))
+        episodes = item.get("pause_episodes", [])
+        if not isinstance(episodes, list):
             raise ValueError(
                 "timeline subject %s pause_episodes must be a list"
-                % item["subject"])
+                % subject)
+        if len(episodes) > MAX_EPISODES_PER_SUBJECT:
+            raise ValueError(
+                "timeline subject %s pause_episodes exceed cap %d"
+                % (subject, MAX_EPISODES_PER_SUBJECT))
+        for episode in episodes:
+            _validate_episode(subject, episode)
     return subjects
 
 
@@ -145,10 +297,22 @@ def _validate_work_items(work_items):
         raise ValueError("work_items must be a list")
     if len(work_items) > MAX_WORK_ITEMS:
         raise ValueError("work_items exceed cap %d" % MAX_WORK_ITEMS)
+    seen = set()
     for item in work_items:
-        if not isinstance(item, dict) or not item.get("subject") \
-                or not item.get("id"):
+        if not isinstance(item, dict):
             raise ValueError("work item malformed: %r" % (item,))
+        subject = _clean_id(item.get("subject"))
+        item_id = _clean_id(item.get("id"))
+        if subject is None or item_id is None:
+            raise ValueError(
+                "work item subject/id must be non-empty unpadded "
+                "strings: %r" % (item,))
+        if (subject, item_id) in seen:
+            # Duplicates planned the same reschedule twice under
+            # one fingerprint (M87).
+            raise ValueError(
+                "work item duplicated: %s %s" % (subject, item_id))
+        seen.add((subject, item_id))
         if item.get("submission_state") not in (
                 "unsent", "uncertain", "in_flight", "sent"):
             raise ValueError(
@@ -167,16 +331,29 @@ def _prior_fingerprints(prior_actions):
     if len(prior_actions) > MAX_PRIOR_ACTIONS:
         raise ValueError("prior_actions exceed cap %d" % MAX_PRIOR_ACTIONS)
     for entry in prior_actions:
-        if not isinstance(entry, dict) or not entry.get("fingerprint"):
+        if not isinstance(entry, dict):
             raise ValueError("prior action malformed: %r" % (entry,))
-        ts = _num(entry.get("executed_at"))
-        if ts is None:
-            ts = _num(entry.get("planned_at"))
+        fingerprint = _clean_id(entry.get("fingerprint"))
+        if fingerprint is None:
+            raise ValueError(
+                "prior action fingerprint must be a non-empty "
+                "unpadded string: %r" % (entry.get("fingerprint"),))
+        stamps = {}
+        for field in ("executed_at", "planned_at"):
+            if entry.get(field) is not None:
+                stamp = _epoch(entry[field])
+                if stamp is None:
+                    # A NaN planned_at made the cooldown comparison
+                    # false and the action was re-planned (M87).
+                    raise ValueError(
+                        "prior action %s %s must be a finite epoch "
+                        ">= 0: %r" % (fingerprint, field, entry[field]))
+                stamps[field] = stamp
+        ts = stamps.get("executed_at", stamps.get("planned_at"))
         if ts is None:
             raise ValueError(
                 "prior action %s has no planned_at/executed_at"
-                % entry["fingerprint"])
-        fingerprint = entry["fingerprint"]
+                % fingerprint)
         if fingerprint not in latest or ts > latest[fingerprint]:
             latest[fingerprint] = ts
     return latest
@@ -319,6 +496,9 @@ def plan_recovery(timeline, policy=None, now=None, prior_actions=None,
     """
     if now is None:
         now = time.time()
+    now = _epoch(now)
+    if now is None:
+        raise ValueError("now must be a finite epoch >= 0")
     subjects = _validate_timeline(timeline)
     items = _validate_work_items(work_items)
     prior = _prior_fingerprints(prior_actions)
