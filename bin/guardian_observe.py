@@ -14,6 +14,15 @@ never silently dropped or overwritten -- silently clearing a drain
 would report the drained subject ok and let admission allow new
 work onto it. Recovery is explicit: repair or remove the file.
 
+Observation corruption (M86, stage 45): a *missing* field still
+reads ``unknown``, but a present-but-malformed state-deciding field
+(resource metric, timestamp, provider status/quota, reachability,
+lane status, subject id) or threshold raises ``ObservationError``
+before any snapshot is written -- silently dropping or coercing it
+read corrupt observations ``ok`` and let admission allow new work.
+A well-formed provider 5xx is a real signal, not corruption: it
+reads ``down`` (other 4xx ``degraded``), never ``ok``.
+
 Input observations are plain dicts (JSON), e.g.::
 
     {"kind": "resource", "id": "host-a", "ts": 1730000000,
@@ -33,6 +42,7 @@ preserved in ``underlying_state``). A manually drained subject reports
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -54,29 +64,152 @@ STATE_SEVERITY = {"down": 5, "degraded": 4, "stale": 3, "unknown": 2,
                   "drained": 1, "ok": 0}
 
 
-def _parse_ts(value):
+class ObservationError(ValueError):
+    """An observation/threshold is present but semantically corrupt.
+
+    Raised instead of silently dropping or coercing the malformed
+    field (M86): a dropped ``cpu_pct: "99"`` or ``ts: NaN`` read the
+    subject ``ok`` forever and admission allowed new work onto it.
+    No snapshot is written; the operator fixes the producer.
+    """
+
+
+def _bad(field, value, why):
+    raise ObservationError(
+        "guardian observation field %r is malformed (%s): %r; "
+        "refusing to silently drop or coerce it" % (field, why, value))
+
+
+def _finite_num(field, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _bad(field, value, "not a number")
+    number = float(value)
+    if not math.isfinite(number):
+        _bad(field, value, "not finite")
+    return number
+
+
+def _validate_thresholds(thresholds):
+    merged = dict(DEFAULT_THRESHOLDS)
+    if thresholds is None:
+        return merged
+    if not isinstance(thresholds, dict):
+        _bad("thresholds", thresholds, "not an object")
+    for key, value in thresholds.items():
+        if key not in DEFAULT_THRESHOLDS:
+            _bad("thresholds." + str(key), value, "unknown threshold")
+        merged[key] = _finite_num("thresholds." + key, value)
+    if merged["stale_after_seconds"] <= 0:
+        _bad("thresholds.stale_after_seconds",
+             merged["stale_after_seconds"], "must be > 0")
+    if merged["resource_warn_pct"] <= 0:
+        _bad("thresholds.resource_warn_pct",
+             merged["resource_warn_pct"], "must be > 0")
+    if merged["resource_warn_pct"] >= merged["resource_crit_pct"]:
+        _bad("thresholds.resource_warn_pct",
+             merged["resource_warn_pct"],
+             "must be < resource_crit_pct %r"
+             % (merged["resource_crit_pct"],))
+    return merged
+
+
+def _validate_id(obs):
+    """Subject id exactly as reported, None if absent (skipped).
+
+    A present-but-malformed id (numeric, padded, colon/control
+    bearing, overlong) raises: coercing/truncating it rewrites the
+    subject key, so drains and admission would address a subject
+    nobody declared while the real one reads ok (M86).
+    """
+    if "id" not in obs:
+        return None
+    value = obs["id"]
+    if not isinstance(value, str) or not value \
+            or value != value.strip() or len(value) > MAX_ID_LEN:
+        _bad("id", value, "not a clean subject id")
+    for char in value:
+        if char == ":" or char.isspace() or ord(char) < 0x20 \
+                or ord(char) == 0x7F:
+            _bad("id", value, "not a clean subject id")
+    return value
+
+
+def _validate_ts(obs):
+    """Observation timestamp, None only when genuinely absent.
+
+    Missing ts reads ``unknown`` (placeholder semantics); a present
+    ts that is NaN/inf/bool/unparsable raises -- NaN/inf compared
+    fresh forever and read ``ok`` (M86).
+    """
+    if "ts" in obs:
+        value = obs["ts"]
+    elif "observed_at" in obs:
+        value = obs["observed_at"]
+    else:
+        return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        return _finite_num("ts", value)
     if isinstance(value, str):
         text = value.strip()
         try:
-            return float(text)
+            return _finite_num("ts", float(text))
         except ValueError:
             pass
         try:
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.timestamp()
-    return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return _finite_num("ts", parsed.timestamp())
+        except (ValueError, OverflowError, OSError):
+            _bad("ts", value, "unparsable timestamp")
+    _bad("ts", value, "not a timestamp")
 
 
-def _num(value):
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    return None
+def _validate_fields(obs, kind):
+    """Validate present state-deciding fields; return them parsed.
+
+    Absent fields stay absent (``unknown`` semantics); present
+    malformed fields raise (M86).
+    """
+    fields = {}
+    if "placeholder" in obs and not isinstance(obs["placeholder"], bool):
+        _bad("placeholder", obs["placeholder"], "not a boolean")
+    if kind == "resource":
+        metrics = {}
+        for name in RESOURCE_METRICS:
+            if name in obs:
+                value = _finite_num(name, obs[name])
+                if value < 0:
+                    _bad(name, obs[name], "negative percentage")
+                metrics[name] = value
+        fields["metrics"] = metrics
+    elif kind == "reachability":
+        if "reachable" in obs:
+            if not isinstance(obs["reachable"], bool):
+                _bad("reachable", obs["reachable"], "not a boolean")
+            fields["reachable"] = obs["reachable"]
+    elif kind == "lane":
+        if "status" in obs:
+            status = obs["status"]
+            if not isinstance(status, str) or status != status.strip():
+                _bad("status", status, "not a clean status string")
+            fields["status"] = status.lower()
+    else:  # provider
+        if "http_status" in obs:
+            value = _finite_num("http_status", obs["http_status"])
+            if value != int(value) or not 100 <= value <= 599:
+                _bad("http_status", obs["http_status"],
+                     "not an HTTP status code")
+            fields["http_status"] = int(value)
+        if "quota_remaining" in obs:
+            fields["quota_remaining"] = _finite_num(
+                "quota_remaining", obs["quota_remaining"])
+        if "quota_supported" in obs:
+            if not isinstance(obs["quota_supported"], bool):
+                _bad("quota_supported", obs["quota_supported"],
+                     "not a boolean")
+            fields["quota_supported"] = obs["quota_supported"]
+    return fields
 
 
 def _subject_key(kind, subject_id):
@@ -85,14 +218,19 @@ def _subject_key(kind, subject_id):
 
 def _evaluate_one(obs, now, thresholds):
     kind = obs.get("kind")
-    subject_id = str(obs.get("id") or "")[:MAX_ID_LEN]
-    reasons = []
-    if kind not in KINDS or not subject_id:
+    if kind not in KINDS:
         return None
-    ts = _parse_ts(obs.get("ts", obs.get("observed_at")))
+    subject_id = _validate_id(obs)
+    if subject_id is None:
+        return None
+    # Validate present state-deciding fields even when the timestamp
+    # is missing: corruption must fail loud, not hide behind unknown.
+    fields = _validate_fields(obs, kind)
+    reasons = []
+    ts = _validate_ts(obs)
     if ts is None:
         state, confidence, age = "unknown", "low", None
-        reasons.append("missing or unparsable timestamp")
+        reasons.append("missing timestamp")
         return {"kind": kind, "id": subject_id, "state": state,
                 "underlying_state": state, "confidence": confidence,
                 "age_seconds": age, "observed_at": None,
@@ -104,8 +242,7 @@ def _evaluate_one(obs, now, thresholds):
         reasons.append("timestamp in the future (clock skew)")
 
     if kind == "resource":
-        seen = {m: _num(obs.get(m)) for m in RESOURCE_METRICS}
-        seen = {m: v for m, v in seen.items() if v is not None}
+        seen = fields["metrics"]
         if not seen:
             state = "unknown"
             reasons.append("no resource metrics reported")
@@ -121,7 +258,7 @@ def _evaluate_one(obs, now, thresholds):
             else:
                 state = "ok"
     elif kind == "reachability":
-        reachable = obs.get("reachable")
+        reachable = fields.get("reachable")
         if reachable is True:
             state = "ok"
         elif reachable is False:
@@ -131,7 +268,7 @@ def _evaluate_one(obs, now, thresholds):
             state = "unknown"
             reasons.append("reachability not reported")
     elif kind == "lane":
-        status = str(obs.get("status") or "").lower()
+        status = fields.get("status", "")
         if status in ("running", "idle", "ready", "ok"):
             state = "ok"
         elif status in ("crashed", "exited", "dead", "failed", "down"):
@@ -145,15 +282,23 @@ def _evaluate_one(obs, now, thresholds):
             reasons.append("lane status not reported" if not status
                            else "unrecognized lane status %s" % status[:32])
     else:  # provider
-        http_status = _num(obs.get("http_status"))
-        quota = _num(obs.get("quota_remaining"))
-        if http_status == 429:
-            state = "degraded"
-            reasons.append("provider rate limited (HTTP 429)")
+        http_status = fields.get("http_status")
+        quota = fields.get("quota_remaining")
+        if http_status is not None and http_status >= 500:
+            # A real 5xx is a signal, not corruption (M86): it used
+            # to be ignored and read ok while the provider was down.
+            state = "down"
+            reasons.append("provider error (HTTP %d)" % http_status)
         elif quota is not None and quota <= 0:
             state = "down"
             reasons.append("provider quota exhausted")
-        elif obs.get("quota_supported") is False:
+        elif http_status == 429:
+            state = "degraded"
+            reasons.append("provider rate limited (HTTP 429)")
+        elif http_status is not None and http_status >= 400:
+            state = "degraded"
+            reasons.append("provider client error (HTTP %d)" % http_status)
+        elif fields.get("quota_supported") is False:
             state = "unknown"
             reasons.append("quota unsupported by provider; availability unknown")
         elif quota is None:
@@ -186,14 +331,28 @@ def evaluate(observations, now=None, thresholds=None, drains=None):
     """
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
-    merged = dict(DEFAULT_THRESHOLDS)
-    if thresholds:
-        for key in DEFAULT_THRESHOLDS:
-            value = _num(thresholds.get(key))
-            if value is not None and value > 0:
-                merged[key] = value
-    drain_set = set(drains or [])
-    raw = list(observations or [])
+    else:
+        now = _finite_num("now", now)
+    merged = _validate_thresholds(thresholds)
+    if drains is None:
+        drain_set = set()
+    elif isinstance(drains, (str, bytes)) \
+            or not hasattr(drains, "__iter__"):
+        _bad("drains", drains, "not an iterable of kind:id keys")
+    else:
+        drain_set = set()
+        for entry in drains:
+            if _valid_drain_key(entry) is None:
+                # A malformed drain key never matches a subject, so
+                # the drained subject would silently read ok (M86).
+                _bad("drains", entry, "not a kind:id drain key")
+            drain_set.add(entry)
+    if observations is None:
+        raw = []
+    elif isinstance(observations, (list, tuple)):
+        raw = list(observations)
+    else:
+        _bad("observations", observations, "not a list")
     truncated = len(raw) > MAX_OBSERVATIONS
     subjects = {}
     skipped = 0
@@ -433,14 +592,27 @@ def _run(args):
     if args.command == "observe":
         with open(args.input, encoding="utf-8") as handle:
             payload = json.load(handle)
-        observations = payload.get("observations", []) \
-            if isinstance(payload, dict) else payload
+        if isinstance(payload, dict):
+            if not isinstance(payload.get("observations"), list):
+                # A typo'd key used to read as zero observations and
+                # overwrite the snapshot with an empty unknown (M86).
+                raise ObservationError(
+                    "guardian observation input %r has no observations "
+                    "list; refusing to write an empty snapshot"
+                    % (args.input,))
+            observations = payload["observations"]
+        elif isinstance(payload, list):
+            observations = payload
+        else:
+            raise ObservationError(
+                "guardian observation input %r is not a list or "
+                "{observations: [...]} object" % (args.input,))
         thresholds = {}
-        if args.stale_after:
+        if args.stale_after is not None:
             thresholds["stale_after_seconds"] = args.stale_after
-        if args.warn_pct:
+        if args.warn_pct is not None:
             thresholds["resource_warn_pct"] = args.warn_pct
-        if args.crit_pct:
+        if args.crit_pct is not None:
             thresholds["resource_crit_pct"] = args.crit_pct
         snapshot = observe_and_persist(
             observations, args.snapshot, drain_path=args.drains,
