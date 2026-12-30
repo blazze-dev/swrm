@@ -23,6 +23,13 @@ Hard guardrails:
 - Fingerprints are recomputed from subject + action + episode start
   (or work-item id) exactly as the planner minted them; an action
   whose fingerprint cannot be recomputed is rejected.
+- Semantic corruption fails loud (M88): present-but-malformed
+  subject / work-item / episode-start evidence, a duplicate
+  fingerprint inside one plan, non-finite hook ``timeout_s`` or
+  unknown hook keys, and ledger rows carrying malformed
+  fingerprint / plan_fingerprint / executed_at are rejected or
+  fail closed -- never silently coerced into a hook run, a
+  cooldown bypass, or an uncaught traceback.
 - Hooks are argv arrays from policy only; placeholder values are
   substituted as data inside one argv element, so shell metacharacters
   in a subject or work-item id can never inject a command.
@@ -375,6 +382,14 @@ def _validate_hooks(policy):
                 % (action, list(planner.ACTIONS)))
         if not isinstance(hook, dict):
             raise ValueError("policy hook %s must be a JSON object" % action)
+        unknown = sorted(str(key) for key in hook
+                         if key not in ("argv", "timeout_s"))
+        if unknown:
+            # A typo'd key (timout_s) used to be silently ignored
+            # and the default timeout applied instead (M88).
+            raise ValueError(
+                "policy hook %s has unknown keys: %s"
+                % (action, unknown))
         argv = hook.get("argv")
         if not isinstance(argv, list) or not argv or \
                 any(not isinstance(part, str) or not part for part in argv):
@@ -390,7 +405,10 @@ def _validate_hooks(policy):
         timeout = hook.get("timeout_s", DEFAULT_TIMEOUT_S)
         if isinstance(timeout, bool) or \
                 not isinstance(timeout, (int, float)) or \
+                not math.isfinite(timeout) or \
                 timeout <= 0 or timeout > MAX_TIMEOUT_S:
+            # NaN made both range comparisons false, voiding the
+            # bounded-execution bound entirely (M88).
             raise ValueError(
                 "policy hook %s timeout_s must be a number in (0, %d]"
                 % (action, MAX_TIMEOUT_S))
@@ -400,12 +418,27 @@ def _validate_hooks(policy):
 
 
 def _expected_fingerprint(action_entry):
+    """Recomputed fingerprint, or None when evidence is malformed.
+
+    The planner only ever mints a clean-id work item or a finite
+    epoch >= 0 episode start (M87); anything else present in the
+    evidence (non-string work_item, string/NaN/bool/list/negative
+    episode_started_at) is semantic corruption, not a seed --
+    it used to re-validate against a matching fingerprint and
+    execute, or crash argv substitution with a TypeError (M88).
+    """
     evidence = action_entry.get("evidence")
     if not isinstance(evidence, dict):
         return None
     if evidence.get("work_item"):
+        if planner._clean_id(evidence["work_item"]) is None:
+            return None
         seed = "work:%s" % evidence["work_item"]
     elif evidence.get("episode_started_at") is not None:
+        if planner._epoch(evidence["episode_started_at"]) is None:
+            return None
+        # Seed keeps the minted representation (int vs float
+        # stringify differently in the fingerprint).
         seed = evidence["episode_started_at"]
     else:
         return None
@@ -428,6 +461,38 @@ def plan_fingerprint(plan):
          "actions": plan.get("actions")},
         sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _check_ledger_row(entry):
+    """Fail closed on present-but-malformed identity/time (M88).
+
+    A NaN/string/bool ``executed_at`` on a fingerprinted row used
+    to be silently ignored for cooldown (re-execution inside the
+    window), and a list/dict fingerprint crashed unhashable
+    instead of refusing. Absent fields keep legacy handling.
+    Compaction checks too: pruning a corrupt row into a checkpoint
+    must not launder it past the cooldown decision.
+    """
+    plan_fingerprint = entry.get("plan_fingerprint")
+    if plan_fingerprint is not None and \
+            not isinstance(plan_fingerprint, str):
+        raise ValueError(
+            "recovery ledger row plan_fingerprint malformed "
+            "(%r); failing closed, nothing executes"
+            % (plan_fingerprint,))
+    fingerprint = entry.get("fingerprint")
+    if fingerprint is not None and \
+            not isinstance(fingerprint, str):
+        raise ValueError(
+            "recovery ledger row fingerprint malformed (%r); "
+            "failing closed, nothing executes" % (fingerprint,))
+    ts = entry.get("executed_at")
+    if fingerprint and ts is not None and \
+            not _is_finite_number(ts):
+        raise ValueError(
+            "recovery ledger row executed_at malformed (%r) for "
+            "fingerprint %s; cooldown cannot be proven, failing "
+            "closed, nothing executes" % (ts, fingerprint))
 
 
 def _ledger_state(ledger_path, cooldown_s=None):
@@ -468,13 +533,14 @@ def _ledger_state(ledger_path, cooldown_s=None):
                         or ts > latest[fingerprint]:
                     latest[fingerprint] = ts
             continue
+        _check_ledger_row(entry)
+        plan_fingerprint = entry.get("plan_fingerprint")
         if entry.get("result") == "plan_consumed" \
-                and entry.get("plan_fingerprint"):
-            consumed.add(entry["plan_fingerprint"])
+                and plan_fingerprint:
+            consumed.add(plan_fingerprint)
         fingerprint = entry.get("fingerprint")
         ts = entry.get("executed_at")
-        if fingerprint and isinstance(ts, (int, float)) \
-                and not isinstance(ts, bool):
+        if fingerprint and ts is not None:
             if fingerprint not in latest or ts > latest[fingerprint]:
                 latest[fingerprint] = float(ts)
     return latest, consumed, torn
@@ -1199,6 +1265,8 @@ def compact_ledger(ledger_path, max_entries, now=None,
             "torn_tail_present": torn,
             "torn_tail_dropped": 0}
     for entry in entries:
+        if entry.get("result") != CHECKPOINT_RESULT:
+            _check_ledger_row(entry)
         if entry.get("result") == CHECKPOINT_RESULT:
             seed = _checkpoint_seed(entry)
             info["pruned_rows"] += seed["pruned_rows"]
@@ -1544,6 +1612,7 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         results = []
         queue = []
         per_subject = {}
+        seen_fingerprints = set()
         attempts = 0
         for entry in actions:
             if not isinstance(entry, dict):
@@ -1554,11 +1623,21 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
             evidence = entry.get("evidence") \
                 if isinstance(entry.get("evidence"), dict) else {}
             work_item = evidence.get("work_item")
-            record = {"schema": LEDGER_SCHEMA, "action": action,
-                      "fingerprint": fingerprint,
+            # Record fields are ledger-bound: a malformed plan must
+            # not poison the ledger with non-string identity fields
+            # that later runs would fail closed on (M88). The
+            # rejection reason still names the offending value.
+            record = {"schema": LEDGER_SCHEMA,
+                      "action": action if isinstance(action, str)
+                      else None,
+                      "fingerprint": fingerprint
+                      if isinstance(fingerprint, str) else None,
                       "plan_fingerprint": pfp,
-                      "subject": subject,
-                      "work_item": work_item, "executed_at": now,
+                      "subject": subject
+                      if isinstance(subject, str) else None,
+                      "work_item": work_item
+                      if isinstance(work_item, str) else None,
+                      "executed_at": now,
                       "duration_s": 0.0, "exit_code": None}
 
             def reject(reason, record=record):
@@ -1580,8 +1659,11 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                 reject("action %s not in policy allowed_actions %s"
                        % (action, bounds["allowed_actions"]))
                 continue
-            if not subject or not isinstance(subject, str):
-                reject("action subject missing or malformed")
+            if planner._clean_id(subject) is None:
+                # Padded/oversized subjects the planner never mints
+                # used to execute verbatim into hook argv (M88).
+                reject("action subject missing or malformed: %r"
+                       % (subject,))
                 continue
             expected = _expected_fingerprint(entry)
             if expected is None:
@@ -1593,6 +1675,15 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                        "recomputed %r; tampered or stale plan"
                        % (fingerprint, expected))
                 continue
+            if fingerprint in seen_fingerprints:
+                # Cooldown only reads the ledger, so the same
+                # fingerprint twice in one plan ran the hook
+                # twice (per_subject_cap defaults to 2) (M88).
+                reject("duplicate fingerprint %s in one plan; "
+                       "hook runs at most once per fingerprint "
+                       "per plan" % fingerprint)
+                continue
+            seen_fingerprints.add(fingerprint)
             last = prior.get(fingerprint)
             if last is not None and now - last < bounds["cooldown_s"]:
                 reject("same fingerprint executed %.0fs ago, inside "
