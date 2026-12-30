@@ -440,6 +440,154 @@ def empty_registry():
     return {"schema": SCHEMA_REGISTRY, "entries": {}}
 
 
+_DIAGNOSIS_STATUSES = ("pending", "running", "done", "failed",
+                       "timeout", "skipped", "exhausted")
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{%d}\Z" % FINGERPRINT_LEN)
+
+
+def _is_epoch(value):
+    return not isinstance(value, bool) \
+        and isinstance(value, (int, float)) \
+        and math.isfinite(value) and value >= 0
+
+
+def _is_count(value, minimum):
+    return not isinstance(value, bool) \
+        and isinstance(value, int) and value >= minimum
+
+
+def _validate_diagnosis(fingerprint, diagnosis):
+    """M89 (#553): a corrupt diagnosis record must fail loud.
+
+    Before this, a non-dict diagnosis crashed scan with an uncaught
+    AttributeError, an unknown status silently never fired, and a
+    ``pending`` record carrying run evidence re-fired the one-shot
+    hook for an episode that had already run.
+    """
+    def fail(field):
+        raise RegistryError(
+            "fingerprint registry entry %r has a malformed "
+            "diagnosis.%s; refusing to overwrite it"
+            % (fingerprint, field))
+    if not isinstance(diagnosis, dict):
+        fail("status")
+    for field in ("status", "ran_at", "exit_code", "digest"):
+        if field not in diagnosis:
+            fail(field)
+    status = diagnosis["status"]
+    if status not in _DIAGNOSIS_STATUSES:
+        fail("status")
+    ran_at = diagnosis["ran_at"]
+    exit_code = diagnosis["exit_code"]
+    digest = diagnosis["digest"]
+    if status in ("pending", "skipped"):
+        # Never ran: any run evidence means the record is corrupt
+        # and treating it as pending would re-fire the hook.
+        if ran_at is not None:
+            fail("ran_at")
+        if exit_code is not None:
+            fail("exit_code")
+        if digest is not None:
+            fail("digest")
+    else:
+        if not _is_epoch(ran_at):
+            fail("ran_at")
+        if status == "done" and exit_code != 0:
+            fail("exit_code")
+        if status in ("running", "timeout") \
+                and exit_code is not None:
+            fail("exit_code")
+        if status == "running" and digest is not None:
+            fail("digest")
+        if exit_code is not None and not _is_count(
+                exit_code, -2 ** 31):
+            fail("exit_code")
+        if digest is not None and not isinstance(digest, str):
+            fail("digest")
+    if "output_truncated" in diagnosis and not isinstance(
+            diagnosis["output_truncated"], bool):
+        fail("output_truncated")
+    if "error" in diagnosis and not isinstance(
+            diagnosis["error"], str):
+        fail("error")
+    # M71 retry fields are optional (pre-M71 registries and
+    # retryless runs lack them) but, when present, must be
+    # well-formed: a corrupt attempt count must never reset
+    # the bound and re-fire the hook.
+    if "attempts" in diagnosis and not _is_count(
+            diagnosis["attempts"], 1):
+        fail("attempts")
+    if "retry_in_scans" in diagnosis and not _is_count(
+            diagnosis["retry_in_scans"], 0):
+        fail("retry_in_scans")
+
+
+def _validate_registry_entry(fingerprint, entry):
+    """M89 (#553): strict semantic validation of one entry.
+
+    scan() trusts these fields arithmetically (episode/seen_count
+    increments, subject set membership, flap-cooldown comparison),
+    so corrupt values crashed it uncaught or silently reset the
+    episode, never resolved, or bypassed the flap cooldown and
+    re-fired the hook. Legacy optional fields (M56 flap) stay
+    optional; resolved+resolved_at=None stays valid (retention
+    fail-safe retain).
+    """
+    def fail(field):
+        raise RegistryError(
+            "fingerprint registry entry %r has a malformed %s; "
+            "refusing to overwrite it" % (fingerprint, field))
+    if not isinstance(entry, dict) \
+            or entry.get("fingerprint") != fingerprint \
+            or not _FINGERPRINT_RE.match(str(fingerprint)):
+        fail("fingerprint")
+    for field in ("subject", "state", "reason", "first_seen",
+                  "last_seen", "seen_count", "episode", "status",
+                  "resolved_at", "diagnosis"):
+        if field not in entry:
+            fail(field)
+    subject = entry["subject"]
+    if not isinstance(subject, str) or not subject \
+            or subject != subject.strip() \
+            or len(subject) > MAX_SUBJECT_LEN:
+        fail("subject")
+    state = entry["state"]
+    if not isinstance(state, str) or not state \
+            or state != state.strip().lower() \
+            or len(state) > MAX_STATE_LEN:
+        fail("state")
+    reason = entry["reason"]
+    if not isinstance(reason, str) \
+            or len(reason) > MAX_REASON_LEN \
+            or normalize_reason(reason) != reason:
+        fail("reason")
+    if fingerprint_for(subject, state, reason) != fingerprint:
+        fail("fingerprint")
+    for field in ("first_seen", "last_seen"):
+        if not _is_epoch(entry[field]):
+            fail(field)
+    if not _is_count(entry["seen_count"], 1):
+        fail("seen_count")
+    if not _is_count(entry["episode"], 1):
+        fail("episode")
+    if entry["status"] not in ("unresolved", "resolved"):
+        fail("status")
+    resolved_at = entry["resolved_at"]
+    if resolved_at is not None and not _is_epoch(resolved_at):
+        fail("resolved_at")
+    if entry["status"] == "unresolved" and resolved_at is not None:
+        fail("resolved_at")
+    # M56 flap fields are optional (pre-M56 registries lack
+    # them) but, when present, must be well-formed.
+    if "flap_count" in entry and not _is_count(
+            entry["flap_count"], 0):
+        fail("flap_count")
+    last_flap_at = entry.get("last_flap_at")
+    if last_flap_at is not None and not _is_epoch(last_flap_at):
+        fail("last_flap_at")
+    _validate_diagnosis(fingerprint, entry["diagnosis"])
+
+
 def load_registry(path):
     """Load the registry; missing file is empty, corrupt raises.
 
@@ -463,43 +611,7 @@ def load_registry(path):
             "fingerprint registry has an unexpected shape/schema; "
             "refusing to overwrite it")
     for fingerprint, entry in data["entries"].items():
-        if not isinstance(entry, dict) \
-                or entry.get("fingerprint") != fingerprint \
-                or entry.get("status") not in ("unresolved", "resolved"):
-            raise RegistryError(
-                "fingerprint registry entry %r is malformed; "
-                "refusing to overwrite it" % fingerprint)
-        # M56 flap fields are optional (pre-M56 registries lack
-        # them) but, when present, must be well-formed.
-        flap_count = entry.get("flap_count", 0)
-        if isinstance(flap_count, bool) \
-                or not isinstance(flap_count, int) or flap_count < 0:
-            raise RegistryError(
-                "fingerprint registry entry %r has a malformed "
-                "flap_count; refusing to overwrite it" % fingerprint)
-        last_flap_at = entry.get("last_flap_at")
-        if last_flap_at is not None and (
-                isinstance(last_flap_at, bool)
-                or not isinstance(last_flap_at, (int, float))
-                or not math.isfinite(last_flap_at)):
-            raise RegistryError(
-                "fingerprint registry entry %r has a malformed "
-                "last_flap_at; refusing to overwrite it" % fingerprint)
-        # M71 retry fields are optional (pre-M71 registries and
-        # retryless runs lack them) but, when present, must be
-        # well-formed: a corrupt attempt count must never reset
-        # the bound and re-fire the hook.
-        diagnosis = entry.get("diagnosis")
-        if isinstance(diagnosis, dict):
-            for field in ("attempts", "retry_in_scans"):
-                value = diagnosis.get(field)
-                if value is not None and (
-                        isinstance(value, bool)
-                        or not isinstance(value, int) or value < 0):
-                    raise RegistryError(
-                        "fingerprint registry entry %r has a "
-                        "malformed diagnosis.%s; refusing to "
-                        "overwrite it" % (fingerprint, field))
+        _validate_registry_entry(fingerprint, entry)
     # M57 tombstones are optional (pre-M57 registries lack the key)
     # but, when present, must be well-formed.
     tombstones = data.get("tombstones", {})
@@ -508,21 +620,25 @@ def load_registry(path):
             "fingerprint registry tombstones has an unexpected "
             "shape; refusing to overwrite it")
     for fingerprint, tombstone in tombstones.items():
+        if fingerprint in data["entries"]:
+            # One identity, two records: scan would resurrect the
+            # entry and consume the tombstone, resetting episode
+            # continuity the tombstone exists to preserve.
+            raise RegistryError(
+                "fingerprint registry tombstone %r duplicates a "
+                "live entry; refusing to overwrite it" % fingerprint)
         if not isinstance(tombstone, dict) \
                 or tombstone.get("fingerprint") != fingerprint \
-                or isinstance(tombstone.get("episode"), bool) \
-                or not isinstance(tombstone.get("episode"), int) \
-                or tombstone["episode"] < 1 \
-                or isinstance(tombstone.get("flap_count", 0), bool) \
-                or not isinstance(tombstone.get("flap_count", 0), int) \
-                or tombstone.get("flap_count", 0) < 0 \
-                or not _finite_number(tombstone.get("pruned_at")):
+                or not _FINGERPRINT_RE.match(str(fingerprint)) \
+                or not _is_count(tombstone.get("episode"), 1) \
+                or not _is_count(tombstone.get("flap_count", 0), 0) \
+                or not _is_epoch(tombstone.get("pruned_at")):
             raise RegistryError(
                 "fingerprint registry tombstone %r is malformed; "
                 "refusing to overwrite it" % fingerprint)
         for field in ("last_flap_at", "resolved_at"):
             value = tombstone.get(field)
-            if value is not None and not _finite_number(value):
+            if value is not None and not _is_epoch(value):
                 raise RegistryError(
                     "fingerprint registry tombstone %r has a "
                     "malformed %s; refusing to overwrite it"

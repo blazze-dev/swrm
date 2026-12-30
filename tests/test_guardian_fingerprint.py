@@ -1033,12 +1033,15 @@ class TestResolvedRetention(FingerprintCase):
             gf.MAX_RESOLVED_RETENTION_S)
 
     def test_malformed_resolved_at_kept_fail_safe(self):
-        fp = gf.fingerprint_for(
-            "lane:lane-1", "down",
-            ["state down pauses new assignments immediately"])
+        # M89 (#553) narrowed this: resolved_at=None (legacy) is
+        # still retained fail-safe, but a string/bool resolved_at
+        # is semantic corruption -- it also bypasses the flap
+        # cooldown and re-fires the hook -- so load fails loud.
+        reason = "state down pauses new assignments immediately"
+        fp = gf.fingerprint_for("lane:lane-1", "down", [reason])
         for bad_resolved_at in (None, "long ago", True):
             entry = {"fingerprint": fp, "subject": "lane:lane-1",
-                     "state": "down", "reason": "x",
+                     "state": "down", "reason": reason,
                      "first_seen": 0.0, "last_seen": 0.0,
                      "seen_count": 1, "episode": 3,
                      "status": "resolved",
@@ -1049,9 +1052,13 @@ class TestResolvedRetention(FingerprintCase):
                       encoding="utf-8") as handle:
                 json.dump({"schema": gf.SCHEMA_REGISTRY,
                            "entries": {fp: entry}}, handle)
-            summary = self.scan_ret([], now=10 ** 9)
-            self.assertEqual(summary["counts"]["pruned"], 0)
-            self.assertEqual(self.only_entry()["episode"], 3)
+            if bad_resolved_at is None:
+                summary = self.scan_ret([], now=10 ** 9)
+                self.assertEqual(summary["counts"]["pruned"], 0)
+                self.assertEqual(self.only_entry()["episode"], 3)
+            else:
+                with self.assertRaises(gf.RegistryError):
+                    self.scan_ret([], now=10 ** 9)
 
     def test_tombstone_cap_evicts_oldest(self):
         original = gf.MAX_TOMBSTONES
